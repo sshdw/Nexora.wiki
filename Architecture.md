@@ -1,49 +1,33 @@
 # Architecture
 
-Source: `docs/ARCHITECTURE.md` and `README.md:38-55` in the main repo. This page is an overview with pointers back to code paths, not a copy of the full spec.
+Layered, local-first desktop app. Stack: Tauri v2, React 19 + TypeScript
+(strict) frontend in `src/`, Rust backend in `src-tauri/src/`, SQLite via
+`rusqlite` (bundled, FTS5).
 
-## Stack
+## Layers (dependency strictly downward)
 
-| Layer | Technology |
-|---|---|
-| Desktop framework | Tauri v2 |
-| Frontend | React 19, TypeScript (strict), Vite |
-| Backend | Rust |
-| Database | SQLite via `rusqlite` (bundled, with FTS5) |
+1. **React UI (`src/`)** — presentational only; no business logic. Data access goes through typed wrappers in `src/lib/` around Tauri `invoke`.
+2. **Commands layer (`src-tauri/src/commands/`)** — thin IPC translation only. Validates args, maps errors to secret-free classified `CommandError`, clones managed state (`Database`, `AgentRunRegistry`, `TaskRegistry`, `TerminalRegistry`, `ConfirmationRegistry`) into worker threads, streams `agent-run-event` / task-event frames. No business logic, no repository/SQL access.
+3. **Application layer (`src-tauri/src/application/`)** — use cases and the agent subsystem: deterministic ReAct runner, run bridge, bounded plan → act → verify → report task loop, three-tier approval gate, autonomy modes, permission evaluation, spend/budget enforcement, governance checkpoints and audit log, context assembly/compaction, snapshots, injection hardening, self-audit, read-only inspector. Also owns the provider-independent execution boundary (`application/execution.rs`).
+4. **Domain layer (`src-tauri/src/domain/`)** — entities and business rules, UI-independent.
+5. **Infrastructure layer (`src-tauri/src/infrastructure/`)** — SQLite (`database.rs`, migrations v1–v14, WAL + FK + busy-timeout), per-table repositories, provider executors (`providers/`), filesystem, OS integration, logging.
+
+AI providers are external services reached only through backend executors behind
+the execution boundary. Nothing above infrastructure touches SQLite or the
+network directly; nothing below commands handles Tauri IPC.
 
 ## Data flow
 
-```
-React UI (src/)
-      ↓
-Tauri IPC commands (thin translation layer)
-      ↓
-Application services (business rules)
-      ↓
-Infrastructure: SQLite repositories · AI provider clients · OS keyring
-```
+User action (React) → Tauri `invoke` with typed args → commands (validate, map
+errors, acquire state) → application logic (use case / runner, approvals,
+budgets) → persistence or AI request (repositories / provider executors) →
+result plus streamed event frames for long-running work → UI update.
 
-Source: `README.md:42-50`.
+## Key rules
 
-## Layers (`src-tauri/src/`)
+- `invoke` args are camelCase (`{ conversationId }`) mapping to snake_case Rust params (`conversation_id`); returned structs and event payloads stay snake_case.
+- New Tauri commands must be registered in the `generate_handler![...]` list in `src-tauri/src/lib.rs`; a missed registration compiles but fails at invoke time.
+- Errors are classified, logged without secrets, and shown to users in clear form; unexpected failures must not corrupt user data.
+- `unsafe_code = "forbid"`; clippy pedantic warnings deny CI.
 
-- **`commands/` — thin IPC translation only.** No business logic, no repository access. Errors become secret-free `CommandError` (`commands/error.rs`) — no credentials, SQL, or message content in error text. Adding a Tauri command always takes three steps:
-  1. `#[tauri::command]` fn in `src-tauri/src/commands/<area>.rs`
-  2. Registration in the `generate_handler![...]` list in `src-tauri/src/lib.rs` (a missed registration compiles fine but fails at invoke time)
-  3. A typed wrapper in `src/lib/tauri.ts`
-- **`application/` — services / business rules.** Includes `application/execution.rs` (provider-independent boundary: `AiMessage`, native tool round-trip fields, classified `ExecutorError`) and `application/flags.rs`, `application/routing.rs`.
-- **`domain/` — entities** (business rules, independent from UI).
-- **`infrastructure/repository/` — SQLite repos**; SQLite is the single source of truth (transactional consistency, migration support — schema details in `docs/DATABASE.md`).
-- **`infrastructure/providers/` — AI provider clients.** Supported provider/model lists are hardcoded `SUPPORTED_MODELS` consts per provider file; OpenAI-compatible providers (xKiro, OpenRouter, NVIDIA NIM, OpenCode Zen) reuse `OpenAiExecutor` with a distinct endpoint.
-
-IPC casing rule (`src/lib/tauri.ts`): `invoke` args are camelCase (`{ conversationId }`) mapping to snake_case Rust params (`conversation_id`); returned structs stay snake_case. Timestamps are Unix seconds.
-
-## Design principles
-
-Separation of Concerns, Single Responsibility, composition over inheritance, explicit dependencies, low coupling, high cohesion, predictable behavior (`docs/ARCHITECTURE.md` §14). Constraints: no distributed systems, no cloud sync, no unjustified background services, no unnecessary abstractions (§15). Future capabilities land as new modules; architecture changes require explicit review (§16).
-
-## Security invariants
-
-- Local-first, least privilege, secure secret storage, input validation, output sanitization (§12).
-- API keys: OS keyring only — never in source, SQLite, or logs (§9, §11, §12).
-- Errors are classified, logged (secret-free), recoverable when possible, and shown to users in clear form; unexpected failures must not corrupt user data (§10).
+See also: [[Database]], [[Providers-and-Models]], [[Agent-Runs]], [[Security-and-Credentials]].
